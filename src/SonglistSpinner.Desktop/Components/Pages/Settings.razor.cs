@@ -203,7 +203,7 @@ public partial class Settings
             var switchingLogOn = _dto.DebugMode && !DiagnosticLog.IsEnabled;
             DiagnosticLog.SetEnabled(_dto.DebugMode);
             if (switchingLogOn) LocalSettings.LogKeptUnreadableSettings();
-            StreamerSession.UpdateConfig(SettingsDtoConverter.ToSpinnerConfig(_dto));
+            await StreamerSession.UpdateConfigAsync(SettingsDtoConverter.ToSpinnerConfig(_dto));
 
             var credential = CredentialDraft.ToCredential(
                 _credentialKind,

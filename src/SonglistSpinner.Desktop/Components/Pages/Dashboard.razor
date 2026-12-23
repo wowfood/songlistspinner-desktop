@@ -105,7 +105,7 @@
                     else
                     {
                         <span id="streamerLabel">Streamer: @DisplayedStreamer</span>
-                        @if (!_isLockedDefault)
+                        @if (!IsLockedDefault)
                         {
                             <button id="changeStreamerBtn" class="small-button" @onclick="ChangeStreamer" disabled="@IsBusy">Change
                             </button>

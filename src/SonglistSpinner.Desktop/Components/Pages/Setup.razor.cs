@@ -154,6 +154,9 @@ public partial class Setup
             return;
         }
 
+        // The verified channel is now the saved default, so a different one loaded earlier must not stay active.
+        await StreamerSession.ChooseDefaultChannelAsync(SettingsDtoConverter.ToSpinnerConfig(_settings));
+
         // Leaving Setup disposes the page and its cancellation source, which the remaining checks would then
         // read, so each one runs only while the page is still shown.
         await InvokeAsync(StateHasChanged);

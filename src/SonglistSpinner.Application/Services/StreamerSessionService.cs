@@ -34,7 +34,7 @@ public sealed class StreamerSessionService : IAsyncDisposable
     private CancellationTokenSource? _subscriptionCts;
     private Task? _subscriptionTask;
     private Task? _refreshTask;
-    private Channel<bool>? _refreshSignals;
+    private Channel<RefreshUrgency>? _refreshSignals;
     private StreamerSessionSnapshot _snapshot = StreamerSessionSnapshot.Empty;
     private bool _refreshSuspended;
 
@@ -126,11 +126,12 @@ public sealed class StreamerSessionService : IAsyncDisposable
         RaiseChanged();
 
         _subscriptionCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
-        _refreshSignals = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
+        // Unbounded, so a burst of routine signals cannot push out one that should end a retry delay. The
+        // refresh loop empties it before every fetch.
+        _refreshSignals = Channel.CreateUnbounded<RefreshUrgency>(new UnboundedChannelOptions
         {
             SingleReader = true,
-            SingleWriter = true,
-            FullMode = BoundedChannelFullMode.DropOldest
+            SingleWriter = false
         });
 
         var subscriptionToken = _subscriptionCts.Token;
@@ -173,6 +174,8 @@ public sealed class StreamerSessionService : IAsyncDisposable
                 lock (_stateGate)
                 {
                     if (_refreshSuspended ||
+                        _snapshot.StreamerId != before.StreamerId ||
+                        _snapshot.Config.Streamer.Platform != before.Config.Streamer.Platform ||
                         !StringComparer.Ordinal.Equals(_snapshot.Streamer, expectedStreamer))
                         return null;
 
@@ -241,19 +244,53 @@ public sealed class StreamerSessionService : IAsyncDisposable
         RaiseChanged();
     }
 
-    public void UpdateConfig(SpinnerConfig config)
-    {
-        var hasChannel = false;
-        lock (_stateGate)
-        {
-            _snapshot = _snapshot with { Config = config };
-            hasChannel = _snapshot.HasChannel;
-        }
+    /// <summary>
+    /// Applies saved settings to the session. A channel loaded by hand stays loaded unless the platform or the
+    /// default channel changed.
+    /// </summary>
+    public Task UpdateConfigAsync(SpinnerConfig config) => ApplyConfigAsync(config, defaultWasChosen: false);
 
-        _overlayService.UpdateConfig(config);
-        RaiseChanged();
-        if (hasChannel)
-            _refreshSignals?.Writer.TryWrite(true);
+    /// <summary>
+    /// Applies settings whose default channel the user has just chosen, so any other loaded channel is unloaded
+    /// even when that default was already the saved one.
+    /// </summary>
+    public Task ChooseDefaultChannelAsync(SpinnerConfig config) => ApplyConfigAsync(config, defaultWasChosen: true);
+
+    private async Task ApplyConfigAsync(SpinnerConfig config, bool defaultWasChosen)
+    {
+        await _channelChangeGate.WaitAsync();
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var current = GetSnapshot();
+            var previous = current.Config.Streamer;
+            var next = config.Streamer;
+            var defaultName = next.DefaultName.Trim();
+            var defaultChanged = !StringComparer.OrdinalIgnoreCase.Equals(defaultName, previous.DefaultName.Trim());
+            var defaultReplacesChannel = defaultName.Length > 0 &&
+                                         (defaultWasChosen || defaultChanged) &&
+                                         !StringComparer.OrdinalIgnoreCase.Equals(defaultName, current.Streamer);
+
+            // A resolved id and subscription belong to one platform. Leave the Dashboard to load
+            // the new default, or prompt for a channel if no default is configured.
+            if (current.HasChannel && (previous.Platform != next.Platform || defaultReplacesChannel))
+            {
+                await ClearChannelAsync(config);
+                return;
+            }
+
+            lock (_stateGate)
+                _snapshot = _snapshot with { Config = config };
+
+            _overlayService.UpdateConfig(config);
+            RaiseChanged();
+            if (current.HasChannel)
+                _refreshSignals?.Writer.TryWrite(RefreshUrgency.Immediate);
+        }
+        finally
+        {
+            _channelChangeGate.Release();
+        }
     }
 
     /// <summary>
@@ -266,7 +303,7 @@ public sealed class StreamerSessionService : IAsyncDisposable
             _refreshSuspended = suspended;
 
         if (!suspended)
-            _refreshSignals?.Writer.TryWrite(true);
+            _refreshSignals?.Writer.TryWrite(RefreshUrgency.Immediate);
     }
 
     public async Task ClearAsync(SpinnerConfig config)
@@ -275,15 +312,7 @@ public sealed class StreamerSessionService : IAsyncDisposable
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            await StopSubscriptionAsync();
-            lock (_stateGate)
-            {
-                _refreshSuspended = false;
-                _snapshot = StreamerSessionSnapshot.Empty with { Config = config };
-            }
-
-            _overlayService.UpdateState(config, [], [], null, "");
-            RaiseChanged();
+            await ClearChannelAsync(config);
         }
         finally
         {
@@ -291,9 +320,22 @@ public sealed class StreamerSessionService : IAsyncDisposable
         }
     }
 
+    private async Task ClearChannelAsync(SpinnerConfig config)
+    {
+        await StopSubscriptionAsync();
+        lock (_stateGate)
+        {
+            _refreshSuspended = false;
+            _snapshot = StreamerSessionSnapshot.Empty with { Config = config };
+        }
+
+        _overlayService.UpdateState(config, [], [], null, "");
+        RaiseChanged();
+    }
+
     private async Task RunEventsAsync(
         int streamerId,
-        ChannelWriter<bool> refreshSignals,
+        ChannelWriter<RefreshUrgency> refreshSignals,
         CancellationToken cancellationToken)
     {
         var wasDisconnected = false;
@@ -308,7 +350,7 @@ public sealed class StreamerSessionService : IAsyncDisposable
                         StreamerSessionHealth.Healthy,
                         "Receiving live queue and history events.",
                         wasDisconnected ? "Realtime updates reconnected." : null);
-                    refreshSignals.TryWrite(true);
+                    refreshSignals.TryWrite(RefreshUrgency.Immediate);
                     wasDisconnected = false;
                     continue;
                 }
@@ -316,7 +358,7 @@ public sealed class StreamerSessionService : IAsyncDisposable
                 if (notification.Kind is StreamerSongListEventKind.QueueChanged or
                     StreamerSongListEventKind.PlayHistoryChanged)
                 {
-                    refreshSignals.TryWrite(true);
+                    refreshSignals.TryWrite(RefreshUrgency.Routine);
                     continue;
                 }
 
@@ -341,30 +383,20 @@ public sealed class StreamerSessionService : IAsyncDisposable
                 $"Realtime updates stopped: {ex.Message}");
             _logger.LogError(ex, "Realtime updates for streamer {StreamerId} stopped", streamerId);
         }
-        finally
-        {
-            refreshSignals.TryComplete();
-        }
+        // Only StopSubscriptionAsync completes the channel. Spins and settings can still request refreshes.
     }
 
     private async Task RunRefreshesAsync(
         string streamer,
-        ChannelReader<bool> refreshSignals,
+        ChannelReader<RefreshUrgency> refreshSignals,
         CancellationToken cancellationToken)
     {
         try
         {
             while (await refreshSignals.WaitToReadAsync(cancellationToken))
             {
-                while (refreshSignals.TryRead(out _))
-                {
-                }
-
                 await Task.Delay(RefreshDebounceDelay, _timeProvider, cancellationToken);
-                while (refreshSignals.TryRead(out _))
-                {
-                }
-
+                DiscardSignals(refreshSignals);
                 await RefreshUntilSucceededAsync(streamer, refreshSignals, cancellationToken);
             }
         }
@@ -381,11 +413,11 @@ public sealed class StreamerSessionService : IAsyncDisposable
     /// <summary>
     /// Retries a failed realtime refresh with exponential backoff instead of waiting for the next
     /// event, which may never come. Stops retrying while refresh is suspended, because resuming
-    /// requests a fresh refresh.
+    /// requests a fresh refresh. An immediate signal ends the current delay and restarts the backoff.
     /// </summary>
     private async Task RefreshUntilSucceededAsync(
         string streamer,
-        ChannelReader<bool> refreshSignals,
+        ChannelReader<RefreshUrgency> refreshSignals,
         CancellationToken cancellationToken)
     {
         var retryDelay = InitialRefreshRetryDelay;
@@ -420,13 +452,51 @@ public sealed class StreamerSessionService : IAsyncDisposable
                 failed = true;
             }
 
-            await Task.Delay(retryDelay, _timeProvider, cancellationToken);
-            // The retry fetches the latest state, so signals that arrived while waiting are already covered.
-            while (refreshSignals.TryRead(out _))
+            if (await WaitForImmediateSignalAsync(refreshSignals, retryDelay, cancellationToken))
             {
+                await Task.Delay(RefreshDebounceDelay, _timeProvider, cancellationToken);
+                retryDelay = InitialRefreshRetryDelay;
+            }
+            else
+            {
+                retryDelay = retryDelay * 2 < MaxRefreshRetryDelay ? retryDelay * 2 : MaxRefreshRetryDelay;
             }
 
-            retryDelay = retryDelay * 2 < MaxRefreshRetryDelay ? retryDelay * 2 : MaxRefreshRetryDelay;
+            // The retry fetches the latest state, so signals that arrived while waiting are already covered.
+            DiscardSignals(refreshSignals);
+        }
+    }
+
+    /// <summary>
+    /// Waits for <paramref name="retryDelay"/>, or until an immediate signal arrives. Routine signals are
+    /// consumed without ending the wait, so a busy queue cannot defeat the backoff.
+    /// </summary>
+    /// <returns><see langword="true"/> when an immediate signal ended the wait.</returns>
+    private async Task<bool> WaitForImmediateSignalAsync(
+        ChannelReader<RefreshUrgency> refreshSignals,
+        TimeSpan retryDelay,
+        CancellationToken cancellationToken)
+    {
+        using var delayCts = new CancellationTokenSource(retryDelay, _timeProvider);
+        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, delayCts.Token);
+        try
+        {
+            await foreach (var urgency in refreshSignals.ReadAllAsync(waitCts.Token))
+            {
+                if (urgency == RefreshUrgency.Immediate) return true;
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
+
+        return false;
+    }
+
+    private static void DiscardSignals(ChannelReader<RefreshUrgency> refreshSignals)
+    {
+        while (refreshSignals.TryRead(out _))
+        {
         }
     }
 
@@ -522,6 +592,15 @@ public sealed class StreamerSessionService : IAsyncDisposable
         _refreshGate.Dispose();
         _lifetimeCts.Dispose();
         GC.SuppressFinalize(this);
+    }
+
+    private enum RefreshUrgency
+    {
+        /// <summary>A queue or history event. A pending retry covers it.</summary>
+        Routine,
+
+        /// <summary>A finished spin, a settings change or a new connection: a pending retry must not delay it.</summary>
+        Immediate
     }
 }
 

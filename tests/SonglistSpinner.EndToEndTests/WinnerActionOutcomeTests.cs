@@ -16,6 +16,27 @@ public class WinnerActionOutcomeTests(SharedApp sharedApp) : IClassFixture<Share
     private const string ApiError = "StreamerSongList returned HTTP 500 (Internal Server Error). database unavailable";
 
     [Fact(Timeout = 180_000)]
+    public async Task Given_ThePostSpinFetchFails_When_LeavingTheWinnerInQueue_Then_OnlyTheSessionRetries()
+    {
+        EndToEnd.SkipUnlessEnabled();
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var scenario = await sharedApp.BeginTestAsync(cancellationToken);
+        var simulator = scenario.Simulator;
+        var dashboard = scenario.Dashboard;
+        await new ChannelSeed("retry_streamer").WithQueued(SongCatalog.TakeOnMe).ApplyAsync(simulator);
+        await dashboard.LoadChannelAndSettleAsync("retry_streamer", simulator, cancellationToken);
+        var dialog = await dashboard.SpinAsync();
+        var before = simulator.RequestsTo(HttpMethod.Get, "/queue").Count;
+        simulator.FailNextRequests(HttpMethod.Get, "/queue", HttpStatusCode.InternalServerError, "unavailable");
+
+        await dialog.LeaveInQueueAsync();
+
+        // A separate Dashboard fetch would consume the failure, and the session would never report recovery.
+        await Expect(dashboard.Status).ToHaveTextAsync("Realtime refresh recovered.");
+        Assert.Equal([500, 200], simulator.RequestsTo(HttpMethod.Get, "/queue").Skip(before).Select(r => r.StatusCode));
+    }
+
+    [Fact(Timeout = 180_000)]
     public async Task Given_AWinner_When_LeftInTheQueue_Then_NothingIsPostedAndTheWheelKeepsEverySeededSong()
     {
         EndToEnd.SkipUnlessEnabled();

@@ -14,6 +14,186 @@ public class StreamerSessionServiceTests
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(15);
 
     [Fact]
+    public async Task Given_ALoadedChannel_When_ThePlatformChanges_Then_TheOldIdentityAndSubscriptionAreCleared()
+    {
+        var events = new ChannelEventSource();
+        var api = new ScriptedStreamerSongListClient();
+        await using var session = new StreamerSessionService(api, events, new OverlayStateService());
+        await session.StartAsync(1, Streamer, new SpinnerConfig(), [Song(7)], [], Song(8), TestContext.Current.CancellationToken);
+        var updated = new SpinnerConfig { Streamer = new() { Platform = StreamerSongListPlatformNames.YouTube } };
+
+        await session.UpdateConfigAsync(updated);
+
+        Assert.Null(session.GetSnapshot().Channel);
+        Assert.Null(session.GetSnapshot().NowPlaying);
+        Assert.True(events.SubscriptionEnded.IsCompleted);
+        Assert.Same(updated, session.GetSnapshot().Config);
+    }
+
+    [Fact]
+    public async Task Given_ALoadedChannel_When_ADifferentDefaultIsSaved_Then_TheDashboardCanLoadTheNewDefault()
+    {
+        var events = new ChannelEventSource();
+        await using var session = new StreamerSessionService(
+            new ScriptedStreamerSongListClient(), events, new OverlayStateService());
+        await session.StartAsync(1, Streamer, new SpinnerConfig(), [Song(7)], [], null, TestContext.Current.CancellationToken);
+        var updated = new SpinnerConfig { Streamer = new() { DefaultName = "another" } };
+
+        await session.UpdateConfigAsync(updated);
+
+        Assert.False(session.GetSnapshot().HasChannel);
+        Assert.Equal("another", session.GetSnapshot().Config.Streamer.DefaultName);
+        Assert.True(events.SubscriptionEnded.IsCompleted);
+    }
+
+    [Fact]
+    public async Task Given_AnotherChannelIsLoaded_When_TheSavedDefaultIsChosenAgain_Then_TheLoadedChannelIsCleared()
+    {
+        var events = new ChannelEventSource();
+        await using var session = new StreamerSessionService(
+            new ScriptedStreamerSongListClient(), events, new OverlayStateService());
+        var config = new SpinnerConfig { Streamer = new() { DefaultName = "another" } };
+        await session.StartAsync(1, Streamer, config, [Song(7)], [], null, TestContext.Current.CancellationToken);
+
+        await session.ChooseDefaultChannelAsync(config);
+
+        Assert.False(session.GetSnapshot().HasChannel);
+        Assert.True(events.SubscriptionEnded.IsCompleted);
+    }
+
+    [Fact]
+    public async Task Given_TheDefaultIsLoaded_When_ItIsChosenAgain_Then_ItStaysLoaded()
+    {
+        var events = new ChannelEventSource();
+        await using var session = new StreamerSessionService(
+            new ScriptedStreamerSongListClient(), events, new OverlayStateService());
+        var config = new SpinnerConfig { Streamer = new() { DefaultName = Streamer } };
+        await session.StartAsync(1, Streamer, config, [Song(7)], [], null, TestContext.Current.CancellationToken);
+
+        await session.ChooseDefaultChannelAsync(config);
+
+        Assert.Equal(Streamer, session.GetSnapshot().Streamer);
+        Assert.False(events.SubscriptionEnded.IsCompleted);
+    }
+
+    [Fact]
+    public async Task Given_AnotherChannelIsLoaded_When_UnrelatedSettingsAreSaved_Then_ItStaysLoaded()
+    {
+        var events = new ChannelEventSource();
+        await using var session = new StreamerSessionService(
+            new ScriptedStreamerSongListClient(), events, new OverlayStateService());
+        var config = new SpinnerConfig { Streamer = new() { DefaultName = "another" } };
+        await session.StartAsync(1, Streamer, config, [Song(7)], [], null, TestContext.Current.CancellationToken);
+        var updated = new SpinnerConfig
+        {
+            Streamer = new() { DefaultName = "another" },
+            PlayHistory = new SpinnerPlayHistoryConfig { Period = "month" }
+        };
+
+        await session.UpdateConfigAsync(updated);
+
+        Assert.Equal(Streamer, session.GetSnapshot().Streamer);
+        Assert.Same(updated, session.GetSnapshot().Config);
+        Assert.False(events.SubscriptionEnded.IsCompleted);
+    }
+
+    [Fact]
+    public async Task Given_AFetchInFlight_When_ASameNamedStreamerOnAnotherPlatformLoads_Then_TheOldResultIsDiscarded()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var api = new ScriptedStreamerSongListClient();
+        var oldQueue = new TaskCompletionSource<SpinnerQueueSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        api.QueueResponses.Enqueue(_ => oldQueue.Task);
+        await using var session = new StreamerSessionService(api, new ChannelEventSource(), new OverlayStateService());
+        await session.StartAsync(1, Streamer, new SpinnerConfig(), [Song(7)], [], null, cancellationToken);
+        var refresh = session.RefreshAsync(Streamer, cancellationToken);
+        await api.QueueFetchStarted.Task.WaitAsync(WaitLimit, cancellationToken);
+        var youTube = new SpinnerConfig { Streamer = new() { Platform = StreamerSongListPlatformNames.YouTube } };
+        await session.StartAsync(2, Streamer, youTube, [Song(8)], [], null, cancellationToken);
+
+        oldQueue.SetResult(QueueWith(41));
+        var refreshed = await refresh.WaitAsync(WaitLimit, cancellationToken);
+
+        Assert.Null(refreshed);
+        Assert.Equal(2, session.GetSnapshot().StreamerId);
+        Assert.Equal([8], session.GetSnapshot().AvailableSongs.Select(song => song.QueueId));
+    }
+
+    [Theory]
+    [InlineData("spin finished")]
+    [InlineData("settings saved")]
+    [InlineData("realtime connected")]
+    public async Task Given_ALongRetryDelay_When_AnImmediateRefreshIsNeeded_Then_ItEndsTheDelayAndRestartsTheBackoff(string cause)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var time = new TimerTrackingTimeProvider();
+        var events = new ChannelEventSource();
+        var api = new ScriptedStreamerSongListClient();
+        await using var session = new StreamerSessionService(api, events, new OverlayStateService(), time);
+        await StartWithFailingRefreshesAsync(session, api, events, time, failures: 6, cancellationToken);
+        Assert.Equal(TimeSpan.FromSeconds(30), await NextTimerAsync(time, cancellationToken));
+
+        // A routine event first: it must neither end the delay nor hide the signal that follows it.
+        events.Publish(StreamerSongListEventKind.QueueChanged);
+        switch (cause)
+        {
+            case "spin finished":
+                session.SetRefreshSuspended(true);
+                session.SetRefreshSuspended(false);
+                break;
+            case "settings saved":
+                await session.UpdateConfigAsync(new SpinnerConfig());
+                break;
+            default:
+                events.Publish(StreamerSongListEventKind.Connected);
+                break;
+        }
+
+        Assert.Equal(TimeSpan.FromMilliseconds(300), await AdvancePastNextTimerAsync(time, cancellationToken));
+        Assert.Equal(TimeSpan.FromSeconds(1), await NextTimerAsync(time, cancellationToken));
+        Assert.Equal(7, api.QueueFetches);
+    }
+
+    [Fact]
+    public async Task Given_ALongRetryDelay_When_OnlyQueueEventsArrive_Then_TheBackoffContinues()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var time = new TimerTrackingTimeProvider();
+        var events = new ChannelEventSource();
+        var api = new ScriptedStreamerSongListClient();
+        await using var session = new StreamerSessionService(api, events, new OverlayStateService(), time);
+        await StartWithFailingRefreshesAsync(session, api, events, time, failures: 3, cancellationToken);
+
+        events.Publish(StreamerSongListEventKind.QueueChanged);
+        events.Publish(StreamerSongListEventKind.PlayHistoryChanged);
+
+        Assert.Equal(TimeSpan.FromSeconds(4), await AdvancePastNextTimerAsync(time, cancellationToken));
+        Assert.Equal(TimeSpan.FromSeconds(8), await NextTimerAsync(time, cancellationToken));
+        Assert.Equal(4, api.QueueFetches);
+    }
+
+    [Fact]
+    public async Task Given_RealtimeHasStopped_When_AWinnerIsDismissed_Then_TheSessionRefreshesOnce()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var events = new ChannelEventSource();
+        var api = new ScriptedStreamerSongListClient();
+        var time = new TimerTrackingTimeProvider();
+        await using var session = new StreamerSessionService(api, events, new OverlayStateService(), time);
+        events.Fail(new IOException("Disconnected"));
+        await session.StartAsync(1, Streamer, new SpinnerConfig(), [Song(7)], [], null, cancellationToken);
+        session.SetRefreshSuspended(true);
+        var refreshed = WaitForChange(session, change => change.Snapshot.AvailableSongs.Length == 0);
+
+        session.SetRefreshSuspended(false);
+        await AdvancePastNextTimerAsync(time, cancellationToken);
+        await refreshed.WaitAsync(WaitLimit, cancellationToken);
+
+        Assert.Equal(1, api.QueueFetches);
+        Assert.Single(api.PlayHistoryPeriods);
+    }
+
+    [Fact]
     public async Task Given_RealtimeRefreshFails_When_NoFurtherEventArrives_Then_RetriesUntilRefreshSucceeds()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -167,7 +347,7 @@ public class StreamerSessionServiceTests
         var refresh = session.RefreshAsync(Streamer, cancellationToken);
         await api.QueueFetchStarted.Task.WaitAsync(WaitLimit, cancellationToken);
 
-        session.UpdateConfig(excludePlayed);
+        await session.UpdateConfigAsync(excludePlayed);
         pendingQueue.SetResult(new SpinnerQueueSnapshot
         {
             Items =
@@ -566,7 +746,7 @@ public class StreamerSessionServiceTests
         session.Changed += (_, change) => notified.Add(change.Snapshot);
         var updated = new SpinnerConfig { PlayHistory = new SpinnerPlayHistoryConfig { Period = "month" } };
 
-        session.UpdateConfig(updated);
+        await session.UpdateConfigAsync(updated);
 
         Assert.Same(updated, Assert.Single(notified).Config);
     }
@@ -586,12 +766,35 @@ public class StreamerSessionServiceTests
         return matched.Task;
     }
 
+    /// <summary>
+    /// Loads a channel whose queue fetches all fail, and lets <paramref name="failures"/> of them happen. The
+    /// next timer the session starts is then the retry delay after the last one.
+    /// </summary>
+    private static async Task StartWithFailingRefreshesAsync(
+        StreamerSessionService session,
+        ScriptedStreamerSongListClient api,
+        ChannelEventSource events,
+        TimerTrackingTimeProvider time,
+        int failures,
+        CancellationToken cancellationToken)
+    {
+        for (var i = 0; i <= failures; i++)
+            api.QueueResponses.Enqueue(_ => throw new IOException("The API is down"));
+        await session.StartAsync(1, Streamer, new SpinnerConfig(), [Song(7)], [], null, cancellationToken);
+        events.Publish(StreamerSongListEventKind.QueueChanged);
+        for (var i = 0; i < failures; i++) await AdvancePastNextTimerAsync(time, cancellationToken);
+    }
+
+    /// <summary>Waits for the session to start its next delay and returns its length.</summary>
+    private static Task<TimeSpan> NextTimerAsync(TimerTrackingTimeProvider time, CancellationToken cancellationToken) =>
+        time.WaitForTimerAsync(cancellationToken).AsTask().WaitAsync(WaitLimit, cancellationToken);
+
     /// <summary>Waits for the session to start its next delay, then moves the clock past it.</summary>
     private static async Task<TimeSpan> AdvancePastNextTimerAsync(
         TimerTrackingTimeProvider time,
         CancellationToken cancellationToken)
     {
-        var dueTime = await time.WaitForTimerAsync(cancellationToken).AsTask().WaitAsync(WaitLimit, cancellationToken);
+        var dueTime = await NextTimerAsync(time, cancellationToken);
         time.Advance(dueTime);
         return dueTime;
     }

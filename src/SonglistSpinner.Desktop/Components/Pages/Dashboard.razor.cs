@@ -24,14 +24,12 @@ public partial class Dashboard
 
     private DotNetObjectReference<Dashboard>? _dotNetRef;
     private DashboardActivity _activity = DashboardActivity.Idle;
-    private bool _isLockedDefault;
     private bool _jsInitialized;
     private bool _loading = true;
     private SpinnerQueueItem? _nowPlaying;
     private LocalOverlayHealth _overlayHealth = new(LocalOverlayServerState.Stopped, 0, null);
     private bool _overlayHealthSubscribed;
     private bool _playedListCollapsed;
-    private CancellationTokenSource? _playedRefreshCts;
     private PlayHistoryItem[] _playedSongs = [];
     private StreamerSessionHealth _realtimeHealth = StreamerSessionHealth.Unknown;
     private string _realtimeHealthDetail = "Waiting for a channel to be loaded.";
@@ -48,14 +46,15 @@ public partial class Dashboard
     private WinnerDialogField[] _winnerFields = [];
     private string? _winnerActionError;
 
-    // Set from a winner action's start until its follow-up refresh ends. The spin, and so the winner,
-    // finishes before that refresh, so this outlives ShowingWinner and the dialog stays busy while it closes.
+    // Keep the dialog busy until it closes, even after the spin has finished.
     private bool _winnerActionPending;
     private int? _winnerQueueId;
     private int? _winnerQueuePosition;
     private bool _preferMarkWinnerPlayed;
 
     private bool IsNowPlayingWinnerActionEnabled => _config.NowPlaying?.Enabled == true;
+    private bool IsLockedDefault => _channel is not null && _config.Streamer.HideChangeOptionWhenDefault &&
+                                    StringComparer.OrdinalIgnoreCase.Equals(_channel.Name, _config.Streamer.DefaultName.Trim());
     private bool IsBusy => _activity != DashboardActivity.Idle;
     private bool IsSpinInProgress => _activity is DashboardActivity.Spinning or DashboardActivity.ShowingWinner;
 
@@ -133,8 +132,6 @@ public partial class Dashboard
             OverlayService.BroadcastCloseWinner();
 
         _lifetimeCts.Cancel();
-        _playedRefreshCts?.Cancel();
-        _playedRefreshCts?.Dispose();
         _wheelCts.Cancel();
         _wheelCts.Dispose();
         await InvokePageCleanupAsync(SpinnerInteropMethods.DisposeDashboardBindings);
@@ -201,9 +198,8 @@ public partial class Dashboard
             var settings = LocalSettings.LoadSettings();
             _config = SettingsDtoConverter.ToSpinnerConfig(settings);
             _preferMarkWinnerPlayed = settings.UpdateQueueAfterSpin && !settings.DisplayNowPlaying;
-            _isLockedDefault = _config.Streamer.HideChangeOptionWhenDefault
-                               && !string.IsNullOrWhiteSpace(_config.Streamer.DefaultName);
-            StreamerSession.UpdateConfig(_config);
+            await StreamerSession.UpdateConfigAsync(_config);
+            if (_lifetimeCts.IsCancellationRequested) return;
             ApplySessionSnapshot(StreamerSession.GetSnapshot());
             StreamerSession.Changed += OnStreamerSessionChanged;
 
@@ -212,7 +208,9 @@ public partial class Dashboard
             return;
         }
 
-        if (_jsInitialized) return;
+        // An overlay connecting during the first render's awaits renders the page again before the settings and the
+        // wheel's elements exist, so the one-time setup waits for the render that follows loading.
+        if (_loading || _jsInitialized) return;
         _jsInitialized = true;
         // A new Dashboard (after Settings, say) starts with the wheel shown and the played list expanded; the
         // overlay keeps the last layout it was sent, so send this one or OBS stays collapsed behind the Dashboard.
@@ -602,9 +600,6 @@ public partial class Dashboard
 
         _winnerQueueId = null;
         _winnerQueuePosition = null;
-        _playedRefreshCts?.Cancel();
-        _playedRefreshCts = new CancellationTokenSource();
-        await RefreshAfterWinnerAsync(_playedRefreshCts.Token);
         await InvokeAsync(StateHasChanged);
     }
 
@@ -649,22 +644,6 @@ public partial class Dashboard
     private async Task OnStreamerKeyDown(KeyboardEventArgs e)
     {
         if (e.Key == "Enter") await LoadStreamer();
-    }
-
-    private async Task RefreshAfterWinnerAsync(CancellationToken ct)
-    {
-        try
-        {
-            if (IsSpinInProgress || _channel is null) return;
-            await RefreshSnapshotAsync(_channel.Name, ct);
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            SetStatus($"Post-spin refresh failed: {ex.Message}");
-            Logger.LogError(ex, "Refreshing {Streamer} after the winner action failed", _channel?.Name);
-            await InvokeAsync(StateHasChanged);
-        }
     }
 
     private async Task RefreshSnapshotAsync(string expectedStreamer, CancellationToken cancellationToken)
